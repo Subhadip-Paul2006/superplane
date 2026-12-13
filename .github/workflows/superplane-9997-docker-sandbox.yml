@@ -1,0 +1,58 @@
+name: SuperPlane 9997 Docker sandbox
+
+on:
+  push:
+    branches:
+      - sandbox/superplane-9997-docker
+
+permissions:
+  contents: read
+
+concurrency:
+  group: superplane-9997-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: 'true'
+  DOCKER_BUILDKIT: '1'
+
+jobs:
+  backend-checks:
+    name: Backend checks
+    if: github.repository == 'Subhadip-Paul2006/superplane'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check Docker and Compose
+        run: |
+          docker info --format '{{.ServerVersion}}'
+          docker compose version
+          df -h .
+      - name: Generate dependencies and test schema
+        run: make ci.setup.unit
+      - name: Run lint, build and formatting checks
+        run: make lint check.build.app check.format.go
+      - name: Check the affected packages
+        run: make test PKG_TEST_PACKAGES='./pkg/automationspec ./pkg/grpc/actions/factories'
+
+  backend-tests:
+    name: Backend unit tests (shard ${{ matrix.shard }})
+    if: github.repository == 'Subhadip-Paul2006/superplane'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Start the integration-test services and generate files
+        run: make ci.setup.unit
+      - name: Run the same Go shard entry point as Semaphore
+        run: make test.coverage.autoparallel SHARD_INDEX=${{ matrix.shard }} SHARD_COUNT=5
