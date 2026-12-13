@@ -67,3 +67,32 @@ func TestStoredAgentSelectionSurvivesFormatChange(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkspaceSourceSwitchClearsUnsupportedThinkingFromYAML(t *testing.T) {
+	for _, test := range []struct {
+		name, original, rewritten string
+		want                      *automationspec.Agent
+	}{
+		{"inherited unsupported", "thinking_level: xhigh", "", nil},
+		{"explicit unsupported", "harness: codex, thinking_level: minimal, skip_setup_commands: false", "", &automationspec.Agent{Harness: automationspec.OpenRouter, Model: "hosted-model", SkipSetupCommands: new(false)}},
+		{"model-only unsupported", "model: old-model, thinking_level: xhigh", "", &automationspec.Agent{Model: "hosted-model"}},
+		{"inherited supported", "thinking_level: medium", "thinking_level: medium", &automationspec.Agent{ThinkingLevel: "medium"}},
+		{"explicit supported", "harness: codex, thinking_level: high", "thinking_level: high", &automationspec.Agent{Harness: automationspec.OpenRouter, Model: "hosted-model", ThinkingLevel: "high"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := definitionHeader + "agent: {" + test.original + "}\n" + manualTrigger + bashStep
+			destination := &automationspec.Agent{Harness: automationspec.OpenRouter, Model: "hosted-model"}
+			accepts := func(value string) bool { return value == "" || value == "low" || value == "medium" || value == "high" }
+			updated, err := automationspec.ReplaceAgentForSourceSwitch(source, destination, accepts)
+			require.NoError(t, err)
+			document, err := automationspec.Parse(updated)
+			require.NoError(t, err)
+			require.Equal(t, test.want, document.Agent)
+			if test.rewritten == "" {
+				require.NotContains(t, updated, "thinking_level:")
+			} else {
+				require.Contains(t, updated, test.rewritten)
+			}
+		})
+	}
+}
