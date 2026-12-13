@@ -13,6 +13,7 @@ import (
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 
+	"github.com/superplanehq/superplane/pkg/automationspec"
 	"github.com/superplanehq/superplane/pkg/core"
 	"github.com/superplanehq/superplane/pkg/database"
 	"github.com/superplanehq/superplane/pkg/features"
@@ -826,6 +827,69 @@ func TestSubscriptionSwitchReplacesAllIntakeDefaultsAtomically(t *testing.T) {
 			assert.False(t, reloaded.OnboardingConfigValue().CodexSubscription)
 			assertCanvasLiveVersion(t, db, app.ID, appLive.ID)
 			assertHostedAgentNode(t, db, app.ID)
+		})
+	}
+}
+
+func TestSwitchFactoryModelSourceRewritesSavedThinkingLevel(t *testing.T) {
+	for _, test := range []struct {
+		source, component, before, after string
+	}{
+		{modelSourceHosted, models.SuperPlaneRunnerComponent, "xhigh", ""},
+		{modelSourceOpenRouter, "runnerOpenRouter", "minimal", ""},
+		{modelSourceOpenRouter, "runnerOpenRouter", "high", "high"},
+	} {
+		t.Run(test.source+"/"+test.before, func(t *testing.T) {
+			r := support.Setup(t)
+			db := database.DB(t.Context())
+			require.NoError(t, models.EnableExperimentalFeature(r.Organization.ID, features.FeatureOrganizationBYOK))
+			factory, err := models.CreateFactory(db, r.Organization.ID, support.RandomName("factory"), "", "")
+			require.NoError(t, err)
+			canvas := createLineAppWithRunner(t, r, factory.ID, "runnerCodex", "integration", "gpt-6.2-sol")
+			require.NoError(t, canvas.StampFactoryAppTemplate(db, "start", models.FactoryAppTemplateCustomAutomationID, 1))
+			live, err := models.FindLiveCanvasVersionInTransaction(db, canvas.ID)
+			require.NoError(t, err)
+			node := findIntakeNode(live.Nodes, "agent")
+			require.NotNil(t, node)
+			node.Configuration["thinkingLevel"] = test.before
+			require.NoError(t, db.Model(live).Update("nodes", datatypes.NewJSONSlice(live.Nodes)).Error)
+			stored := &models.AutomationSource{
+				ID: uuid.New(), OrganizationID: r.Organization.ID, FactoryID: factory.ID, Name: canvas.Name,
+				ArtifactID: canvas.ID.String(), ArtifactRevision: live.ID.String(), Revision: 1,
+				Source: "apiVersion: v2\nkind: Automation\nname: Inspect a task\nagent:\n  thinking_level: " + test.before +
+					"\n  skip_setup_commands: false\ntriggers:\n  - uses: manual\nsteps:\n  - name: Inspect\n    bash: git status --short\n",
+			}
+			require.NoError(t, stored.Save(db))
+			key := ""
+			if test.source == modelSourceOpenRouter {
+				key = "sk-test"
+				stubProviderModels(r.Registry, "openrouter", []string{"openai/gpt-6.2-sol"})
+			}
+			_, _, err = SwitchFactoryModelSourceInTransaction(t.Context(), r.Registry, r.Organization.ID.String(), factory.ID.String(), test.source, key, "", "")
+			require.NoError(t, err)
+			current, err := models.FindLiveCanvasVersionInTransaction(db, canvas.ID)
+			require.NoError(t, err)
+			node = findIntakeNode(current.Nodes, "agent")
+			require.NotNil(t, node)
+			assert.Equal(t, test.component, node.ComponentName())
+			if test.after == "" {
+				assert.NotContains(t, node.Configuration, "thinkingLevel")
+			} else {
+				assert.Equal(t, test.after, node.Configuration["thinkingLevel"])
+			}
+			var runtime models.CanvasNode
+			require.NoError(t, db.Where("workflow_id = ? AND node_id = ?", canvas.ID, "agent").First(&runtime).Error)
+			assert.Equal(t, node.Configuration["thinkingLevel"], runtime.Configuration.Data()["thinkingLevel"])
+			reloaded, err := models.FindAutomationSourceByArtifact(db, r.Organization.ID, canvas.ID.String())
+			require.NoError(t, err)
+			assert.Equal(t, current.ID.String(), reloaded.ArtifactRevision)
+			doc, err := automationspec.Parse(reloaded.Source)
+			require.NoError(t, err)
+			require.NotNil(t, doc.Agent)
+			assert.Equal(t, automationspec.Harness(""), doc.Agent.Harness)
+			assert.Equal(t, test.after, doc.Agent.ThinkingLevel)
+			require.NotNil(t, doc.Agent.SkipSetupCommands)
+			assert.False(t, *doc.Agent.SkipSetupCommands)
 		})
 	}
 }
